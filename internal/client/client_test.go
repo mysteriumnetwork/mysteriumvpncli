@@ -279,18 +279,117 @@ func TestClientRefreshesTokenAfterUnauthorized(t *testing.T) {
 
 func TestShouldRetry(t *testing.T) {
 	tests := []struct {
+		method     string
 		statusCode int
+		answered   bool
 		want       bool
 	}{
-		{http.StatusUnauthorized, false},
-		{http.StatusTooManyRequests, true},
-		{http.StatusInternalServerError, true},
-		{http.StatusBadGateway, true},
+		{http.MethodPost, http.StatusUnauthorized, false, false},
+		{http.MethodPost, http.StatusPaymentRequired, true, false},
+		{http.MethodPost, http.StatusForbidden, false, false},
+		{http.MethodPost, http.StatusTooManyRequests, true, true},
+		{http.MethodPost, http.StatusInternalServerError, false, true},
+		{http.MethodPost, http.StatusBadGateway, false, true},
+		{http.MethodPost, http.StatusInternalServerError, true, false},
+		{http.MethodPost, http.StatusGatewayTimeout, true, false},
+		{http.MethodGet, http.StatusInternalServerError, true, true},
 	}
 
 	for _, test := range tests {
-		if got := shouldRetry(test.statusCode); got != test.want {
-			t.Errorf("shouldRetry(%d) = %v, want %v", test.statusCode, got, test.want)
+		if got := shouldRetry(test.method, test.statusCode, test.answered); got != test.want {
+			t.Errorf("shouldRetry(%s, %d, %v) = %v, want %v", test.method, test.statusCode, test.answered, got, test.want)
 		}
+	}
+}
+
+func TestAPIAnswered(t *testing.T) {
+	for body, want := range map[string]bool{
+		`{"status":500,"error":{"code":"2332","message":"no server","reason":"no_instance"}}`: true,
+		`{"type":"https://example.com/522","status":522,"cloudflare_error":true}`:             false,
+		`{"error":"invalid_grant"}`:           false,
+		`{"error":{"message":"no code"}}`:     false,
+		`{}`:                                  false,
+		`[]`:                                  false,
+		``:                                    false,
+		`<html><title>Blocked</title></html>`: false,
+	} {
+		if got := apiAnswered([]byte(body)); got != want {
+			t.Errorf("apiAnswered(%s) = %v, want %v", body, got, want)
+		}
+	}
+}
+
+func TestRetryAfter(t *testing.T) {
+	for value, want := range map[string]time.Duration{
+		"":                              0,
+		"soon":                          0,
+		"-5":                            0,
+		"3":                             3 * time.Second,
+		"Wed, 21 Oct 2015 07:28:00 GMT": 0,
+	} {
+		if got := retryAfter(http.Header{"Retry-After": {value}}); got != want {
+			t.Errorf("retryAfter(%q) = %s, want %s", value, got, want)
+		}
+	}
+	date := time.Now().Add(time.Minute).UTC().Format(http.TimeFormat)
+	if got := retryAfter(http.Header{"Retry-After": {date}}); got < 55*time.Second || got > time.Minute {
+		t.Errorf("retryAfter(%q) = %s, want about a minute", date, got)
+	}
+}
+
+func TestRateLimitedRequests(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		retryAfter string
+		// limited is how many requests get a 429 before one gets through.
+		limited      int32
+		wantAttempts int32
+		wantWait     time.Duration
+	}{
+		{"waits longer each time", "", 2, 3, 30 * time.Millisecond},
+		{"gives up after the last retry", "", 10, 4, 70 * time.Millisecond},
+		{"waits as long as the server asks", "1", 1, 2, time.Second},
+		{"leaves a long wait to the user", "60", 1, 1, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				if attempts.Add(1) > test.limited {
+					_, _ = writer.Write([]byte(`{}`))
+					return
+				}
+				if test.retryAfter != "" {
+					writer.Header().Set("Retry-After", test.retryAfter)
+				}
+				writer.WriteHeader(http.StatusTooManyRequests)
+				_, _ = writer.Write([]byte(`{"status":429,"error":{"code":"4029","message":"Too many requests"}}`))
+			}))
+			defer server.Close()
+
+			apiClient, err := New(server.URL, time.Second, false)
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+			apiClient.rateLimitDelay = 10 * time.Millisecond
+
+			start := time.Now()
+			err = apiClient.Post(context.Background(), "/resource", nil, nil)
+			elapsed := time.Since(start)
+			if got := attempts.Load(); got != test.wantAttempts {
+				t.Errorf("attempts = %d, want %d", got, test.wantAttempts)
+			}
+			if elapsed < test.wantWait {
+				t.Errorf("waited %s, want at least %s", elapsed, test.wantWait)
+			}
+			var apiErr *APIError
+			if test.wantAttempts > test.limited {
+				if err != nil {
+					t.Errorf("error = %v, want none", err)
+				}
+			} else if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+				t.Errorf("error = %v, want status 429", err)
+			}
+		})
 	}
 }

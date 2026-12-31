@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mysteriumnetwork/mysteriumvpncli/internal/auth"
@@ -247,4 +249,41 @@ func (function tunnelRunnerFunc) Up(ctx context.Context, configPath string) erro
 
 func (tunnelRunnerFunc) Down(context.Context, string) error {
 	return nil
+}
+
+// A connect the API has refused must reach it once: repeating it opens the same
+// failing connection again.
+func TestConnectSendsAPIErrorsOnce(t *testing.T) {
+	for _, test := range []struct {
+		status int
+		code   string
+		want   string
+	}{
+		{http.StatusInternalServerError, "2332", "[ERROR] mystvpn connect: HTTP status 500 (Internal Server Error): the VPN service is temporarily unavailable; try again later\n"},
+		{http.StatusPaymentRequired, "payment_required", "[ERROR] mystvpn connect: HTTP status 402 (Payment Required): a VPN subscription is required; check your subscription in the Mysterium VPN app\n"},
+	} {
+		t.Run(test.code, func(t *testing.T) {
+			configureTestHome(t)
+			saveTestAuthToken(t)
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/v1/connection/connect" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(test.status)
+				_, _ = fmt.Fprintf(w, `{"status":%d,"error":{"code":%q,"message":"failed"}}`, test.status, test.code)
+			}))
+			defer server.Close()
+			cfg := config.Load()
+			cfg.APIURL = server.URL + "/api/v1"
+
+			result := executeCLI([]string{"connect", "--country", "DE", "--ip-type", "hosting"}, cfg, &endToEndTunnelRunner{})
+			assertCommandResult(t, result, 1, "", test.want)
+			if got := requests.Load(); got != 1 {
+				t.Errorf("requests = %d, want 1", got)
+			}
+		})
+	}
 }
