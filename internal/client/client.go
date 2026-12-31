@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,10 @@ import (
 const (
 	defaultMaxRetries = 3
 	defaultRetryDelay = 100 * time.Millisecond
+	// A rate limit lets the next request through after seconds, not milliseconds.
+	defaultRateLimitDelay = time.Second
+	// After a longer wait than this the user should decide whether to try again.
+	maxRateLimitDelay = 10 * time.Second
 	// Location catalogues include translations and can exceed 1 MiB.
 	maxResponseBodySize = 16 << 20
 )
@@ -48,6 +53,7 @@ type Client struct {
 	onUnauthorized func(context.Context) (string, error)
 	maxRetries     int
 	retryDelay     time.Duration
+	rateLimitDelay time.Duration
 }
 
 // New creates a Client configured with the supplied base URL and timeout.
@@ -71,6 +77,8 @@ func New(baseURL string, timeout time.Duration, debug bool) (*Client, error) {
 		Logger:     log.Default(),
 		maxRetries: defaultMaxRetries,
 		retryDelay: defaultRetryDelay,
+
+		rateLimitDelay: defaultRateLimitDelay,
 	}, nil
 }
 
@@ -179,7 +187,7 @@ func (c *Client) do(ctx context.Context, method, endpoint string, requestBody, r
 				return 0, fmt.Errorf("send request: %w", err)
 			}
 			if retryAttempt < c.maxRetries {
-				if err := c.waitForRetry(ctx, retryAttempt); err != nil {
+				if err := c.waitForRetry(ctx, c.retryDelay<<retryAttempt); err != nil {
 					return 0, err
 				}
 				retryAttempt++
@@ -222,15 +230,25 @@ func (c *Client) do(ctx context.Context, method, endpoint string, requestBody, r
 			}
 		}
 
-		domains.recordStatus(response.StatusCode)
-		if shouldRetry(response.StatusCode) && retryAttempt < c.maxRetries {
-			if err := c.waitForRetry(ctx, retryAttempt); err != nil {
-				return response.StatusCode, err
+		// An error from the API itself is its answer: the domain works, and any
+		// other domain leads to the same API.
+		answered := apiAnswered(body)
+		unavailable := unavailableStatus(response.StatusCode) && !answered
+		domains.record(!unavailable)
+		if retryAttempt < c.maxRetries && shouldRetry(method, response.StatusCode, answered) {
+			delay := c.retryDelay << retryAttempt
+			if response.StatusCode == http.StatusTooManyRequests {
+				delay = max(c.rateLimitDelay<<retryAttempt, retryAfter(response.Header))
 			}
-			retryAttempt++
-			continue
+			if delay <= maxRateLimitDelay {
+				if err := c.waitForRetry(ctx, delay); err != nil {
+					return response.StatusCode, err
+				}
+				retryAttempt++
+				continue
+			}
 		}
-		if unavailableStatus(response.StatusCode) && domains.next(ctx) {
+		if unavailable && domains.next(ctx) {
 			retryAttempt = 0
 			continue
 		}
@@ -268,8 +286,7 @@ func (c *Client) unauthorizedHandler() func(context.Context) (string, error) {
 	return c.onUnauthorized
 }
 
-func (c *Client) waitForRetry(ctx context.Context, attempt int) error {
-	delay := c.retryDelay * time.Duration(1<<attempt)
+func (c *Client) waitForRetry(ctx context.Context, delay time.Duration) error {
 	c.debugf("retrying request in %s", delay)
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -301,8 +318,38 @@ func readResponseBody(body io.ReadCloser) ([]byte, error) {
 	return data, nil
 }
 
-func shouldRetry(statusCode int) bool {
-	return statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError
+// shouldRetry reports whether the same request may succeed in a moment. A POST
+// the API has answered with an error is not repeated: the API has already tried
+// to do what was asked, and would most likely fail the same way again.
+func shouldRetry(method string, statusCode int, answered bool) bool {
+	if statusCode == http.StatusTooManyRequests {
+		return true
+	}
+	return statusCode >= http.StatusInternalServerError && (!answered || method != http.MethodPost)
+}
+
+// apiAnswered tells an error of the API from one made on the way to it, such as
+// a block page or a gateway error. Being JSON is not enough: the CDN in front of
+// the API sends its own errors as JSON too.
+func apiAnswered(body []byte) bool {
+	var answer struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(body, &answer) == nil && answer.Error.Code != ""
+}
+
+// retryAfter returns the wait a response asks for, or zero if it asks for none.
+func retryAfter(header http.Header) time.Duration {
+	value := header.Get("Retry-After")
+	if seconds, err := strconv.ParseUint(value, 10, 31); err == nil {
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(time.Until(at), 0)
+	}
+	return 0
 }
 
 func newAPIError(statusCode int, body []byte) *APIError {

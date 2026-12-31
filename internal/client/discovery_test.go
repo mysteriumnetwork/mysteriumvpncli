@@ -99,6 +99,61 @@ func TestDiscoveryOnlyForAvailabilityFailures(t *testing.T) {
 	}
 }
 
+// The API's own errors are the same on every domain, so they must neither move a
+// request to another domain nor count against the one that delivered them.
+func TestAPIErrorsStayOnTheirDomain(t *testing.T) {
+	const apiError = `{"status":500,"error":{"code":"2332","message":"no server","reason":"no_instance"}}`
+	const cdnError = `{"type":"https://example.com/522","status":522,"cloudflare_error":true}`
+	for _, test := range []struct {
+		name      string
+		method    string
+		status    int
+		body      string
+		wantCalls int // on each domain tried
+		wantHosts int
+	}{
+		{"post", http.MethodPost, 500, apiError, 1, 1},
+		{"post timeout", http.MethodPost, 504, apiError, 1, 1},
+		{"post refused", http.MethodPost, 403, apiError, 1, 1},
+		{"get", http.MethodGet, 500, apiError, 1 + defaultMaxRetries, 1},
+		{"gateway error", http.MethodPost, 502, "<html>Bad Gateway</html>", 1 + defaultMaxRetries, 3},
+		{"cdn error", http.MethodPost, 522, cdnError, 1 + defaultMaxRetries, 3},
+		{"block page", http.MethodPost, 403, "<html>Blocked</html>", 1, 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, err := New("https://primary.example.com", time.Second, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.retryDelay = time.Millisecond
+			list := &fallbackList{}
+			c.Discovery = list
+			c.DomainState = NewDomainState("")
+			calls := map[string]int{}
+			c.HTTPClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls[r.URL.Hostname()]++
+				return &http.Response{StatusCode: test.status, Body: io.NopCloser(strings.NewReader(test.body)), Header: make(http.Header)}, nil
+			})
+			if test.method == http.MethodPost {
+				err = c.Post(context.Background(), "action", nil, nil)
+			} else {
+				err = c.Get(context.Background(), "action", nil)
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != test.status {
+				t.Fatalf("error = %v, want status %d", err, test.status)
+			}
+			if len(calls) != test.wantHosts || calls["primary.example.com"] != test.wantCalls {
+				t.Fatalf("calls = %v, want %d on each of %d domains", calls, test.wantCalls, test.wantHosts)
+			}
+			order := c.DomainState.order("https://primary.example.com", []string{"primary.example.com", "first.example.com"})
+			if test.wantHosts == 1 && (order[0] != "primary.example.com" || list.calls != 0) {
+				t.Fatalf("API error counted against its domain: order %v, %d discovery calls", order, list.calls)
+			}
+		})
+	}
+}
+
 // A timed-out primary must switch domains after one attempt, even when ordinary
 // retries are enabled. The fallback gets a fresh request timeout.
 func TestTimeoutFailsOverImmediately(t *testing.T) {

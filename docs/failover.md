@@ -5,13 +5,24 @@ cached availability can select a working alternative during a failure cooldown. 
 have a default overall timeout of 30 seconds and a 5-second dial limit for
 connecting (DNS/TCP). TLS handshakes, waiting for an API response, and reading its
 body share the overall request budget; TLS has no separate timeout. With discovery enabled, transport failures
-move directly to the next domain without retrying the failed domain. HTTP 5xx
-responses retain normal retries. After a transport or response-read failure, HTTP
-5xx, 403, or 451,
+move directly to the next domain without retrying the failed domain.
+
+An error of the API itself is its answer, whichever domain it came through. The
+API's errors are JSON with an `error.code`; block pages and gateway errors lack it,
+even when they are JSON. An API error neither changes the domain nor marks it as
+failed. After an API error with HTTP 5xx, a POST such as `connect` is not repeated;
+other requests are retried on the same domain.
+
+HTTP 5xx responses from anything else retain normal retries. After a transport or
+response-read failure, or an HTTP 5xx, 403, or 451 that is not an API error,
 the CLI tries alternative domains in discovery mapping order. It replaces only
 the hostname, preserving the scheme, port, path, query, headers, and request body.
-HTTP 401 continues to use the existing token-refresh flow; other API errors do
+HTTP 401 continues to use the existing token-refresh flow; other statuses do
 not trigger domain discovery.
+
+After HTTP 429 the CLI stays on the same domain and retries up to three times,
+waiting 1, 2, and 4 seconds, or longer if `Retry-After` asks for it. If that is
+more than 10 seconds, the command stops and reports the rate limit instead.
 
 Discovery loads `https://static-resources-hub.github.io/config.json`, falling back
 to `https://raw.githubusercontent.com/static-resources-hub/static-resources-hub.github.io/main/config.json`
