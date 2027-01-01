@@ -100,18 +100,28 @@ Once configured, the repository provides future updates through apt. If you
 previously installed a standalone binary, see
 [Switching from standalone to a Debian package](#switching-from-standalone-to-a-debian-package).
 
+If you added this repository before 1 January 2027, `apt update` now reports a
+missing key, because the signing key was replaced on that date. Install the new
+key once:
+
+```sh
+curl -fsSLo repository-key.asc https://repository.mysterium.network/repository-key.asc
+sudo install -m 0644 repository-key.asc /etc/apt/keyrings/mysterium.asc
+sudo apt update
+```
+
 ### Install from the Arch Linux repository
 
 On Arch Linux **x86_64**, the package and command are both named `mystvpn`.
 Download the repository key and verify that its full fingerprint is
-`F979027FD871A8BCC935CBF3350BCB79ADB738C2` before trusting it:
+`E5D3EA58549CF3B3C04AF6645EF3B19D51E70FFA` before trusting it:
 
 ```sh
 curl -fsSLo repository-key.asc https://repository.mysterium.network/repository-key.asc
 gpg --show-keys --with-fingerprint repository-key.asc
 sudo pacman-key --init
 sudo pacman-key --add repository-key.asc
-sudo pacman-key --lsign-key F979027FD871A8BCC935CBF3350BCB79ADB738C2
+sudo pacman-key --lsign-key E5D3EA58549CF3B3C04AF6645EF3B19D51E70FFA
 ```
 
 Add this section once to `/etc/pacman.conf`, keeping the literal `$arch`:
@@ -133,6 +143,13 @@ Future versions arrive through `sudo pacman -Syu`. If you previously installed a
 standalone binary, remove `/usr/local/bin/mystvpn` after installing the package,
 then run `hash -r` so your shell finds the packaged executable. Existing user
 configuration and authentication state stay in place.
+
+If you added this repository before 1 January 2027, remove the old signing key,
+then repeat the key steps at the start of this section:
+
+```sh
+sudo pacman-key --delete F979027FD871A8BCC935CBF3350BCB79ADB738C2
+```
 
 For a manual package installation, download `mystvpn-<version>-1-x86_64.pkg.tar.zst`
 and its `.sha256` from [GitHub Releases](https://github.com/mysteriumnetwork/mysteriumvpncli/releases),
